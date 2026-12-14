@@ -1,9 +1,9 @@
 [package]
 name = "wx_db_explorer"
-version = "0.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "WeChat 4.x read-only database engine (SQLCipher4 incremental WAL decrypt + modular query + memory media export)"
-license = "Apache-2.0"
+license.workspace = true
 
 [[bin]]
 name = "wx_db_explorer"
