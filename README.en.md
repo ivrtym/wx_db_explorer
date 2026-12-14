@@ -11,6 +11,21 @@ A pure-Rust, read-only WeChat 4.x local database engine, event-driven HTTP/UDS &
 
 ---
 
+## Screenshots
+
+| Multi-Account Switcher & Chat Timeline (`/ui`) | Contacts & Relation Classification (`/ui`) |
+| :---: | :---: |
+| ![Multi-Account Switcher & Chat Timeline](./screenshots/截图%202026-12-14%2011-40-38.webp) | ![Contacts & Relation Classification](./screenshots/截图%202026-12-14%2011-42-24.webp) |
+
+<details>
+<summary>📖 Expand Swagger UI (OpenAPI 3.0.3 Interactive Docs) screenshot</summary>
+
+![Swagger OpenAPI 3.0.3 Interactive Docs](./screenshots/截图%202026-12-14%2011-34-05.webp)
+
+</details>
+
+---
+
 ## 1. Workspace Architecture
 
 ```text

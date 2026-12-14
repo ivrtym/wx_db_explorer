@@ -17,6 +17,23 @@
 
 ---
 
+## 界面预览
+
+> 本地内置单页 Web 查询台（`/ui`）与 Swagger OpenAPI 3.0.3 文档（`/swagger`）：
+
+| 多账号切换与群聊消息时间线 | 联系人关系解码与分类 |
+| :---: | :---: |
+| ![多账号切换与群聊消息时间线](./screenshots/截图%202026-12-14%2011-40-38.webp) | ![联系人关系解码与分类](./screenshots/截图%202026-12-14%2011-42-24.webp) |
+
+<details>
+<summary>📖 展开查看 Swagger UI（OpenAPI 3.0.3 交互文档）截图</summary>
+
+![Swagger OpenAPI 3.0.3 接口文档](./screenshots/截图%202026-12-14%2011-34-05.webp)
+
+</details>
+
+---
+
 ## 目录
 
 1. [工作区结构与模块分层](#1-工作区结构与模块分层)
@@ -273,6 +290,14 @@ A pure-Rust, read-only WeChat 4.x local database engine, event-driven HTTP/UDS &
 - **Native Multi-Account**: Automatic multi-account discovery (`discover_accounts`), per-account key/media/decrypted DB isolation (`accounts/<account>/`), parallel Linux `inotify` watchers across active accounts, `?account=` / `X-Wx-Account` request routing, default account hot-switching, and self profile (`nick_name`, `alias`, `avatar_url`).
 - **High-Performance Engine**: Zero-heap-allocation in-place page decryption (`decrypt_page_into`), O(1) schema-checked incremental WAL merge (`try_incremental_wal`), deadlock-free pooled shard access (`DbPool::with_shards` + `prepare_cached`), and primary-process-first `/proc/<pid>/mem` scanning (`find_all_multi`).
 - **UI Unread vs. Business Ingestion Separation**: Clearly separates WeChat client UI red-badge state (`ui_unread` / `GET /v1/ui-unread`) from cursor-based incremental ingestion (`GET /v1/messages/changes` & SSE).
+
+## Screenshots
+
+| Multi-Account Switcher & Chat Timeline (`/ui`) | Contacts & Relation Classification (`/ui`) |
+| :---: | :---: |
+| ![Multi-Account Switcher & Chat Timeline](./screenshots/截图%202026-12-14%2011-40-38.webp) | ![Contacts & Relation Classification](./screenshots/截图%202026-12-14%2011-42-24.webp) |
+
+![Swagger OpenAPI 3.0.3 Docs](./screenshots/截图%202026-12-14%2011-34-05.webp)
 
 ## Architecture Overview
 
