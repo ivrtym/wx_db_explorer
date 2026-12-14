@@ -98,19 +98,26 @@ pub fn extract(pid: i32) -> Result<Extracted> {
     let mut specs: Vec<KeySpec> = Vec::new();
     let mut cfg_dwords: Vec<u32> = Vec::new();
     let mut cfgs: Vec<u64> = Vec::new();
-    for a in anchors {
-        let mut pair = Vec::with_capacity(16);
-        pair.extend_from_slice(&a.to_le_bytes());
-        pair.extend_from_slice(&(ANCHOR.len() as u64).to_le_bytes());
-        for q in proc::find_all(pid, &pair)? {
+    let needles: Vec<Vec<u8>> = anchors
+        .iter()
+        .map(|a| {
+            let mut pair = Vec::with_capacity(16);
+            pair.extend_from_slice(&a.to_le_bytes());
+            pair.extend_from_slice(&(ANCHOR.len() as u64).to_le_bytes());
+            pair
+        })
+        .collect();
+    let pair_hits = proc::find_all_multi(pid, &needles)?;
+    let mut mem = File::open(format!("/proc/{pid}/mem")).ok();
+    for (a, qs) in anchors.into_iter().zip(pair_hits) {
+        for q in qs {
             let Some(node_addr) = q.checked_sub(0x10) else {
                 continue;
             };
-            let mut mem = match File::open(format!("/proc/{pid}/mem")) {
-                Ok(f) => f,
-                Err(_) => continue,
+            let Some(ref mut mem_file) = mem else {
+                continue;
             };
-            let Some(node) = proc::read_at(&mut mem, node_addr, 0x50) else {
+            let Some(node) = proc::read_at(mem_file, node_addr, 0x50) else {
                 continue;
             };
             if node.len() < 0x30 {
@@ -129,14 +136,14 @@ pub fn extract(pid: i32) -> Result<Extracted> {
                 cfgs.push(cfg);
             }
             // cfg+0x40 = cfgDword：图片密钥 = MD5(str(cfgDword) + wxid)[:16]，xor = cfgDword & 0xFF
-            if let Some(dw) = proc::read_at(&mut mem, cfg + 0x40, 4) {
+            if let Some(dw) = proc::read_at(mem_file, cfg + 0x40, 4) {
                 let v = u32::from_le_bytes(dw[..4].try_into().unwrap());
                 if v != 0 && !cfg_dwords.contains(&v) {
                     cfg_dwords.push(v);
                 }
             }
             for off in [0x98u64, 0x88] {
-                let Some(head) = proc::read_at(&mut mem, cfg + off, 0x10) else {
+                let Some(head) = proc::read_at(mem_file, cfg + off, 0x10) else {
                     continue;
                 };
                 let (Some(ptr), Some(len)) = (u64_at(&head, 0), u64_at(&head, 8)) else {
@@ -145,7 +152,7 @@ pub fn extract(pid: i32) -> Result<Extracted> {
                 if len == 0 || len > 4096 {
                     continue;
                 }
-                let Some(blob) = proc::read_at(&mut mem, ptr, len as usize) else {
+                let Some(blob) = proc::read_at(mem_file, ptr, len as usize) else {
                     continue;
                 };
                 let mut plain = vec![0u8; blob.len()];
@@ -201,15 +208,27 @@ struct KeyCache {
     cfg_dwords: Vec<u32>,
 }
 
+/// 全局默认/兼容密钥缓存路径：`~/.local/share/wx_db_explorer/keys.json`。
 pub fn cache_file() -> std::path::PathBuf {
     cache_root().join("keys.json")
 }
 
+/// 按账号隔离的密钥缓存路径：`~/.local/share/wx_db_explorer/accounts/<account>/keys.json`。
+pub fn cache_file_for(account: &str) -> std::path::PathBuf {
+    cache_root()
+        .join("accounts")
+        .join(account)
+        .join("keys.json")
+}
+
 fn load_cache(path: &Path) -> (HashMap<String, [u8; 32]>, Vec<u32>) {
-    // 兼容旧版缓存目录（首次以 wx_db_explorer 运行时不必重新扫内存）
+    // 优先读取指定路径；不存在时回退读取全局 keys.json 与旧版 wx_db_rs 缓存以便平滑迁移
+    let global = cache_file();
     let legacy = crate::paths::legacy_cache_root().join("keys.json");
     let path = if path.exists() {
         path.to_path_buf()
+    } else if path != global && global.exists() {
+        global
     } else {
         legacy
     };
@@ -258,15 +277,14 @@ fn save_cache(path: &Path, keys: &HashMap<String, [u8; 32]>, dwords: &[u32]) {
     }
 }
 
-/// 缓存优先；缺库才扫描进程内存。返回 (可用密钥, 失败原因)。
-pub fn load_or_extract(
+/// 仅读磁盘缓存并按页 1 HMAC 验真（零 `/proc` 扫描），用于服务毫秒级热启动。
+pub fn load_cached_verified(
     dbs: &[DbFile],
     cache_path: &Path,
-) -> Result<(HashMap<String, [u8; 32]>, Vec<u32>, Option<String>)> {
+) -> (HashMap<String, [u8; 32]>, Vec<u32>) {
     let mut keys = HashMap::new();
-    let (cached, mut dwords) = load_cache(cache_path);
+    let (cached, dwords) = load_cache(cache_path);
     for (rel, key) in cached {
-        // 只保留仍能通过页 1 HMAC 的条目
         if let Some(db) = dbs.iter().find(|d| d.rel == rel) {
             if let Some(p1) = read_page1(&db.path) {
                 if verify_key(&key, &p1) {
@@ -275,6 +293,15 @@ pub fn load_or_extract(
             }
         }
     }
+    (keys, dwords)
+}
+
+/// 缓存优先；缺库才扫描进程内存。返回 (可用密钥, 失败原因)。
+pub fn load_or_extract(
+    dbs: &[DbFile],
+    cache_path: &Path,
+) -> Result<(HashMap<String, [u8; 32]>, Vec<u32>, Option<String>)> {
+    let (mut keys, mut dwords) = load_cached_verified(dbs, cache_path);
 
     let missing: Vec<&DbFile> = dbs.iter().filter(|d| !keys.contains_key(&d.rel)).collect();
     if missing.is_empty() {

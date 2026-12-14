@@ -1,10 +1,4 @@
 //! 采集（Collector）与监听（Tailer）。
-//!
-//! 设计见 `docs/READ_API_V2.md`：
-//! - 游标 `(chat, sort_seq, shard, local_id)`：唯一且单调，续采不重不漏；
-//! - 检查点整体原子落盘（tmp + rename），崩溃后从上次位置继续；
-//! - 投递语义 **at-least-once**，消费方按自然键去重；
-//! - 同一会话内严格按 `sort_seq` 升序，跨会话不保证全局顺序。
 
 use crate::query::{self, Ctx};
 use anyhow::{Context, Result};
@@ -12,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use wx_db_types::Message;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Cursor {
@@ -73,7 +68,7 @@ fn now_secs() -> i64 {
 
 /// 解密快照代次：所有源库 mtime 的最大值。
 pub fn epoch_of(ctx: &Ctx) -> u64 {
-    ctx.dbs
+    ctx.db_files()
         .iter()
         .filter_map(|d| d.path.metadata().ok()?.modified().ok())
         .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -82,16 +77,11 @@ pub fn epoch_of(ctx: &Ctx) -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------
-// Sink
-// ---------------------------------------------------------------------------
-
 pub trait Sink {
     fn write(&mut self, dataset: &str, key: &str, payload: &serde_json::Value) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
 }
 
-/// 流式 JSONL：每行 `{"schema":1,"dataset":..,"key":..,"payload":..}`。
 pub struct JsonlSink {
     w: BufWriter<std::fs::File>,
     pub rows: usize,
@@ -102,7 +92,6 @@ impl JsonlSink {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        // 追加写：增量采集不能把上一次的结果覆盖掉
         let f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -129,7 +118,6 @@ impl Sink for JsonlSink {
     }
 }
 
-/// SQLite sink：按 `(dataset, key)` 幂等 upsert。
 pub struct SqliteSink {
     conn: rusqlite::Connection,
     pub rows: usize,
@@ -166,10 +154,6 @@ impl Sink for SqliteSink {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 采集
-// ---------------------------------------------------------------------------
-
 pub struct CollectOpts {
     pub chats: Option<Vec<String>>,
     pub kinds: Option<HashSet<String>>,
@@ -185,7 +169,7 @@ pub struct CollectReport {
     pub epoch: u64,
 }
 
-fn message_key(m: &crate::model::Message) -> String {
+fn message_key(m: &Message) -> String {
     format!(
         "{}:{}",
         m.chat,
@@ -272,7 +256,6 @@ pub fn collect_messages(
     Ok(report)
 }
 
-/// 维度数据一次性导出（联系人/群/成员/标签/会话）。
 pub fn collect_dimension(ctx: &Ctx, dataset: &str, sink: &mut dyn Sink) -> Result<usize> {
     let mut n = 0usize;
     match dataset {
@@ -303,11 +286,7 @@ pub fn collect_dimension(ctx: &Ctx, dataset: &str, sink: &mut dyn Sink) -> Resul
         }
         "labels" => {
             for l in query::labels(ctx)? {
-                sink.write(
-                    "labels",
-                    &l.label_id.to_string(),
-                    &serde_json::to_value(&l)?,
-                )?;
+                sink.write("labels", &l.label_id.to_string(), &serde_json::to_value(&l)?)?;
                 n += 1;
             }
         }
@@ -323,14 +302,6 @@ pub fn collect_dimension(ctx: &Ctx, dataset: &str, sink: &mut dyn Sink) -> Resul
     Ok(n)
 }
 
-// ---------------------------------------------------------------------------
-// 监听
-// ---------------------------------------------------------------------------
-
-/// 缺口启发式：相邻两条消息的 `sort_seq` 间隔超过 5 分钟就当一次可疑缺口。
-///
-/// `sort_seq` 是毫秒时间戳，群静默很久本来就是空档，所以这里只**报告**，
-/// 不阻断；真正的判据应由消费方按业务容忍度决定。
 pub const GAP_MS: i64 = 5 * 60 * 1000;
 
 pub fn is_gap(prev: i64, next: i64) -> bool {
@@ -423,44 +394,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checkpoint_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wx_db_rs_cp_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("cp.json");
-        let mut cp = Checkpoint::default();
-        cp.cursors.insert(
-            "a@chatroom".into(),
-            Cursor {
-                chat: "a@chatroom".into(),
-                sort_seq: 123,
-                shard: "s".into(),
-                local_id: 7,
-            },
-        );
-        cp.save(&p).unwrap();
-        let got = Checkpoint::load(&p);
-        assert_eq!(got.cursors["a@chatroom"].sort_seq, 123);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn gap_heuristic() {
-        assert!(!is_gap(0, 1000));
-        assert!(!is_gap(1000, 2000));
-        assert!(is_gap(1000, 1000 + GAP_MS + 1));
-        assert!(!is_gap(1000, 900));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 朋友圈 / 互动增量
-// ---------------------------------------------------------------------------
-
 pub fn collect_moments(ctx: &Ctx, sink: &mut dyn Sink, state: &Path, full: bool) -> Result<usize> {
     let mut cp = Checkpoint::load(state);
     cp.epoch = epoch_of(ctx);
@@ -511,11 +444,7 @@ pub fn collect_interactions(
             break;
         }
         for i in &rows {
-            sink.write(
-                "interactions",
-                &i.local_id.to_string(),
-                &serde_json::to_value(i)?,
-            )?;
+            sink.write("interactions", &i.local_id.to_string(), &serde_json::to_value(i)?)?;
             n += 1;
             after = after.max(i.local_id);
         }
@@ -529,10 +458,6 @@ pub fn collect_interactions(
     cp.save(state)?;
     Ok(n)
 }
-
-// ---------------------------------------------------------------------------
-// 维度快照与 diff（M7）
-// ---------------------------------------------------------------------------
 
 fn row_hash(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
@@ -551,7 +476,7 @@ pub fn dimension_snapshot(ctx: &Ctx) -> Result<HashMap<String, HashMap<String, S
     for c in query::contacts(ctx, Some(""), 1_000_000)? {
         contacts.insert(
             c.username.clone(),
-            row_hash(&[&c.username, &c.nick_name, &c.remark]),
+            row_hash(&[&c.username, &c.alias, &c.nick_name, &c.remark]),
         );
     }
     out.insert("contacts".into(), contacts);
@@ -570,6 +495,7 @@ pub fn dimension_snapshot(ctx: &Ctx) -> Result<HashMap<String, HashMap<String, S
                 key,
                 row_hash(&[
                     &m.username,
+                    &m.alias,
                     &m.nick_name,
                     &m.remark,
                     if m.is_owner { "1" } else { "0" },
@@ -595,7 +521,7 @@ pub fn dimension_snapshot(ctx: &Ctx) -> Result<HashMap<String, HashMap<String, S
             s.username.clone(),
             row_hash(&[
                 &s.username,
-                &s.unread.to_string(),
+                &s.ui_unread.to_string(),
                 &s.summary,
                 &s.last_time.to_string(),
             ]),
@@ -650,7 +576,6 @@ pub fn dimension_diff(
     out
 }
 
-/// 对比并可选更新检查点；返回各数据集的变更。
 pub fn collect_diff(
     ctx: &Ctx,
     state: &Path,
@@ -683,4 +608,38 @@ pub fn collect_diff(
         cp.save(state)?;
     }
     Ok(diffs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wx_db_rs_cp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("cp.json");
+        let mut cp = Checkpoint::default();
+        cp.cursors.insert(
+            "a@chatroom".into(),
+            Cursor {
+                chat: "a@chatroom".into(),
+                sort_seq: 123,
+                shard: "s".into(),
+                local_id: 7,
+            },
+        );
+        cp.save(&p).unwrap();
+        let got = Checkpoint::load(&p);
+        assert_eq!(got.cursors["a@chatroom"].sort_seq, 123);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap_heuristic() {
+        assert!(!is_gap(0, 1000));
+        assert!(!is_gap(1000, 2000));
+        assert!(is_gap(1000, 1000 + GAP_MS + 1));
+        assert!(!is_gap(1000, 900));
+    }
 }

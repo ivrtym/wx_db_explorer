@@ -1,0 +1,31 @@
+[package]
+name = "wx_db_explorer"
+version = "0.2.0"
+edition = "2021"
+description = "WeChat 4.x read-only database engine (SQLCipher4 incremental WAL decrypt + modular query + memory media export)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "wx_db_explorer"
+path = "src/main.rs"
+
+[dependencies]
+wx-db-types = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+memchr = "2"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
+aes = "0.8"
+cbc = "0.1"
+cipher = "0.4"
+md-5 = "0.10"
+rusqlite = { workspace = true }
+zstd = "0.13"
+chrono = { workspace = true }
+ureq = "2"
+libc = { workspace = true }

@@ -1,0 +1,10 @@
+[package]
+name = "wx-db-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure DTO and event contracts for wx_db_explorer and wx-db-service (zero SQLite / OS dependencies)"
+
+[dependencies]
+chrono = { workspace = true }
+serde = { workspace = true }

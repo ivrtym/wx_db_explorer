@@ -153,6 +153,7 @@ fn walk_collect(base: &Path, dir: &Path, out: &mut Vec<DbFile>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     #[allow(dead_code)]
     pub root: PathBuf,
@@ -160,48 +161,81 @@ pub struct Account {
     pub dir: PathBuf,
 }
 
-pub fn pick_account(root: &Path, want: Option<&str>) -> Result<Account> {
-    let dirs = account_dirs(root);
-    if dirs.is_empty() {
-        return Err(anyhow!("{} 下没有含 db_storage 的账号目录", root.display()));
+/// 账号目录名去掉末尾 4 位哈希，得到 wxid。
+pub fn account_wxid(account: &str) -> String {
+    if account.len() > 5 && account.as_bytes()[account.len() - 5] == b'_' {
+        account[..account.len() - 5].to_string()
+    } else {
+        account.to_string()
     }
-    let dir = match want {
-        Some(w) => dirs
-            .iter()
-            .find(|d| d.file_name().and_then(|s| s.to_str()) == Some(w))
-            .or_else(|| {
-                dirs.iter().find(|d| {
-                    d.file_name()
-                        .and_then(|s| s.to_str())
-                        .map(|n| n.starts_with(w))
-                        .unwrap_or(false)
-                })
-            })
-            .ok_or_else(|| anyhow!("找不到账号目录：{w}"))?
-            .clone(),
-        None => dirs[0].clone(),
-    };
+}
+
+/// 账号下 `db_storage` 中最近修改的 `.db`/`.db-wal` 时间戳（秒）。
+pub fn latest_mtime(account_dir: &Path) -> u64 {
+    newest_mtime(&account_dir.join("db_storage"))
+}
+
+fn account_from_dir(root: &Path, dir: PathBuf) -> Account {
     let account = dir
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("unknown")
         .to_string();
-    Ok(Account {
+    Account {
         root: root.to_path_buf(),
         account,
         dir,
-    })
+    }
+}
+
+/// 判断目标选择串（目录名、`wxid` 或目录前缀）是否匹配该账号。
+pub fn matches_account_selector(acct: &Account, want: &str) -> bool {
+    let w = want.trim();
+    !w.is_empty() && (acct.account == w || acct.wxid() == w || acct.account.starts_with(w))
+}
+
+/// 枚举 `xwechat_files` 下全部含 `db_storage` 的账号，按最新活跃度倒序。
+pub fn discover_accounts(db_dir: Option<&Path>) -> Result<(PathBuf, Vec<Account>)> {
+    let root = detect_root(db_dir)
+        .ok_or_else(|| anyhow!("没找到 xwechat_files（可传 --db-dir）"))?;
+    let accounts = account_dirs(&root)
+        .into_iter()
+        .map(|d| account_from_dir(&root, d))
+        .collect();
+    Ok((root, accounts))
+}
+
+pub fn pick_account(root: &Path, want: Option<&str>) -> Result<Account> {
+    let accounts: Vec<Account> = account_dirs(root)
+        .into_iter()
+        .map(|d| account_from_dir(root, d))
+        .collect();
+    if accounts.is_empty() {
+        return Err(anyhow!("{} 下没有含 db_storage 的账号目录", root.display()));
+    }
+    match want {
+        Some(w) => {
+            let w = w.trim();
+            accounts
+                .iter()
+                .find(|a| a.account == w)
+                .or_else(|| accounts.iter().find(|a| a.wxid() == w))
+                .or_else(|| accounts.iter().find(|a| a.account.starts_with(w)))
+                .cloned()
+                .ok_or_else(|| anyhow!("找不到账号目录：{w}"))
+        }
+        None => Ok(accounts[0].clone()),
+    }
 }
 
 impl Account {
     /// 目录名去掉末尾 4 位哈希，得到 wxid。
     pub fn wxid(&self) -> String {
-        let n = &self.account;
-        if n.len() > 5 && n.as_bytes()[n.len() - 5] == b'_' {
-            n[..n.len() - 5].to_string()
-        } else {
-            n.clone()
-        }
+        account_wxid(&self.account)
+    }
+
+    pub fn last_mtime(&self) -> u64 {
+        latest_mtime(&self.dir)
     }
 }
 
@@ -236,4 +270,52 @@ pub fn wal_sidecar(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_os_string();
     s.push("-wal");
     PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_discovery_and_selectors_support_multi_account() {
+        let base = std::env::temp_dir().join(format!(
+            "wx_paths_multi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("alice_a1b2/db_storage/session")).unwrap();
+        fs::create_dir_all(base.join("bob_c3d4/db_storage/session")).unwrap();
+        fs::create_dir_all(base.join("not_an_account")).unwrap();
+
+        fs::write(base.join("alice_a1b2/db_storage/session/session.db"), b"a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(base.join("bob_c3d4/db_storage/session/session.db"), b"b").unwrap();
+
+        let (root, accts) = discover_accounts(Some(&base)).unwrap();
+        assert_eq!(root, base);
+        assert_eq!(accts.len(), 2);
+
+        let a_by_wxid = pick_account(&root, Some("alice")).unwrap();
+        assert_eq!(a_by_wxid.account, "alice_a1b2");
+        assert_eq!(a_by_wxid.wxid(), "alice");
+
+        let b_by_dir = pick_account(&root, Some("bob_c3d4")).unwrap();
+        assert_eq!(b_by_dir.account, "bob_c3d4");
+        assert_eq!(b_by_dir.wxid(), "bob");
+
+        assert!(matches_account_selector(&a_by_wxid, "alice"));
+        assert!(matches_account_selector(&a_by_wxid, "alice_a1b2"));
+        assert!(!matches_account_selector(&a_by_wxid, "bob"));
+
+        assert!(crate::keys::cache_file_for("alice_a1b2")
+            .ends_with("accounts/alice_a1b2/keys.json"));
+        assert!(crate::media::key_cache_file_for("alice_a1b2")
+            .ends_with("accounts/alice_a1b2/image_key.json"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

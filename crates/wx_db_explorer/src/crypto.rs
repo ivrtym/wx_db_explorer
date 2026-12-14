@@ -48,37 +48,46 @@ pub fn verify_key(key: &[u8; KEY_SZ], page1: &[u8]) -> bool {
     tag[..] == page1[PAGE_SZ - 64..PAGE_SZ]
 }
 
-/// 解一页，返回 4096 字节明文页（尾部 reserve 填 0）。
-pub fn decrypt_page(key: &[u8; KEY_SZ], page: &[u8], pgno: u32) -> Result<Vec<u8>> {
+/// 原地解密一页到调用方提供的 4096 字节缓冲（零堆分配；尾部 reserve 填 0）。
+pub fn decrypt_page_into(
+    key: &[u8; KEY_SZ],
+    page: &[u8],
+    pgno: u32,
+    out: &mut [u8; PAGE_SZ],
+) -> Result<()> {
     if page.len() < PAGE_SZ {
         bail!("页长度不足：{}", page.len());
     }
     let iv = &page[PAGE_SZ - RESERVE_SZ..PAGE_SZ - RESERVE_SZ + 16];
-    let enc = if pgno == 1 {
-        &page[16..PAGE_SZ - RESERVE_SZ]
+    let enc_end = PAGE_SZ - RESERVE_SZ;
+    let start = if pgno == 1 {
+        out[..SALT_SZ].copy_from_slice(b"SQLite format 3\0");
+        SALT_SZ
     } else {
-        &page[..PAGE_SZ - RESERVE_SZ]
+        0
     };
-    let mut buf = enc.to_vec();
-    let dec = Aes256CbcDec::new(key.into(), iv.into())
-        .decrypt_padded_mut::<NoPadding>(&mut buf)
+    out[start..enc_end].copy_from_slice(&page[start..enc_end]);
+    Aes256CbcDec::new(key.into(), iv.into())
+        .decrypt_padded_mut::<NoPadding>(&mut out[start..enc_end])
         .map_err(|e| anyhow::anyhow!("AES 解密失败：{e}"))?;
-    let mut out = Vec::with_capacity(PAGE_SZ);
-    if pgno == 1 {
-        out.extend_from_slice(b"SQLite format 3\0");
-    }
-    out.extend_from_slice(dec);
-    out.extend(std::iter::repeat(0u8).take(RESERVE_SZ));
-    debug_assert_eq!(out.len(), PAGE_SZ);
-    Ok(out)
+    out[enc_end..].fill(0);
+    Ok(())
 }
 
-/// 整库解密（不合并 WAL）。
+/// 解一页，返回 4096 字节明文页（尾部 reserve 填 0）。
+pub fn decrypt_page(key: &[u8; KEY_SZ], page: &[u8], pgno: u32) -> Result<Vec<u8>> {
+    let mut out = [0u8; PAGE_SZ];
+    decrypt_page_into(key, page, pgno, &mut out)?;
+    Ok(out.to_vec())
+}
+
+/// 整库解密（不合并 WAL；零逐页堆分配）。
 pub fn decrypt_file(src: &Path, dst: &Path, key: &[u8; KEY_SZ]) -> Result<()> {
     let mut f = File::open(src)?;
     let out = File::create(dst)?;
-    let mut w = BufWriter::new(out);
-    let mut page = vec![0u8; PAGE_SZ];
+    let mut w = BufWriter::with_capacity(256 * 1024, out);
+    let mut page = [0u8; PAGE_SZ];
+    let mut plain = [0u8; PAGE_SZ];
     let mut pgno: u32 = 1;
     loop {
         let mut got = 0usize;
@@ -94,11 +103,9 @@ pub fn decrypt_file(src: &Path, dst: &Path, key: &[u8; KEY_SZ]) -> Result<()> {
         }
         if got < PAGE_SZ {
             // 尾部不足一页：SQLite 正常不会出现，补零继续
-            for b in page[got..].iter_mut() {
-                *b = 0;
-            }
+            page[got..].fill(0);
         }
-        let plain = decrypt_page(key, &page, pgno)?;
+        decrypt_page_into(key, &page, pgno, &mut plain)?;
         w.write_all(&plain)?;
         pgno += 1;
     }
@@ -135,7 +142,7 @@ mod tests {
 /// 只合并 salt 与 WAL 头一致的帧：微信 checkpoint 会重置 WAL（salt 递增），
 /// 旧世代帧若被合并会用过期页覆盖新数据，直接毁库。
 pub fn merge_wal(db: &Path, wal: &Path, key: &[u8; KEY_SZ], from_frame: usize) -> Result<usize> {
-    let db_f = std::fs::OpenOptions::new()
+    let mut db_f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(db)?;
@@ -152,7 +159,8 @@ pub fn merge_wal(db: &Path, wal: &Path, key: &[u8; KEY_SZ], from_frame: usize) -
     let mut last = from_frame;
     let mut max_pgno: u32 = 0;
     let mut fh = [0u8; WAL_FRAME_HDR_SZ as usize];
-    let mut page = vec![0u8; PAGE_SZ];
+    let mut page = [0u8; PAGE_SZ];
+    let mut pt = [0u8; PAGE_SZ];
 
     for i in from_frame..frames {
         let off = WAL_HEADER_SZ + i as u64 * WAL_FRAME_SZ;
@@ -168,7 +176,7 @@ pub fn merge_wal(db: &Path, wal: &Path, key: &[u8; KEY_SZ], from_frame: usize) -
         if &fh[8..16] != salt || pgno == 0 {
             continue;
         }
-        let pt = decrypt_page(key, &page, pgno)?;
+        decrypt_page_into(key, &page, pgno, &mut pt)?;
         if pgno == 1 {
             if &pt[..16] != b"SQLite format 3\0" {
                 continue;
@@ -183,7 +191,7 @@ pub fn merge_wal(db: &Path, wal: &Path, key: &[u8; KEY_SZ], from_frame: usize) -
     // 合并后修正页 1 的页数（偏移 28..32，大端）
     let len = db_f.metadata()?.len();
     let db_pages = ((len + PAGE_SZ as u64 - 1) / PAGE_SZ as u64) as u32;
-    let mut p1 = vec![0u8; PAGE_SZ];
+    let mut p1 = [0u8; PAGE_SZ];
     if db_f.read_exact_at(&mut p1, 0).is_ok() {
         let hdr_pages = u32::from_be_bytes(p1[28..32].try_into().unwrap());
         let new_pages = hdr_pages.max(max_pgno).max(db_pages);
@@ -192,12 +200,12 @@ pub fn merge_wal(db: &Path, wal: &Path, key: &[u8; KEY_SZ], from_frame: usize) -
             db_f.write_all_at(&p1, 0)?;
         }
     }
-    db_f.sync_all()?;
+    db_f.flush()?;
     Ok(last)
 }
 
 #[cfg(test)]
-fn encrypt_page_for_test(key: &[u8; KEY_SZ], plain: &[u8], pgno: u32) -> Vec<u8> {
+pub(crate) fn encrypt_page_for_test(key: &[u8; KEY_SZ], plain: &[u8], pgno: u32) -> Vec<u8> {
     use aes::cipher::BlockEncryptMut;
     type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
     let iv = [3u8; 16];
@@ -220,7 +228,6 @@ fn encrypt_page_for_test(key: &[u8; KEY_SZ], plain: &[u8], pgno: u32) -> Vec<u8>
 #[cfg(test)]
 mod wal_tests {
     use super::*;
-    use std::io::Write as _;
 
     fn build_db(path: &std::path::Path) {
         let mut page1 = vec![0u8; PAGE_SZ];

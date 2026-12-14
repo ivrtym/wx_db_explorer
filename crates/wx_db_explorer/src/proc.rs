@@ -19,9 +19,10 @@ fn exe_of(pid: i32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
-/// 微信相关进程（wechat/weixin/WeChatAppEx），按 RSS 降序。
+/// 微信相关进程（优先 `wechat`/`weixin` 主进程；仅当不存在时回退 `WeChatAppEx`），按 RSS 降序。
 pub fn find_pids() -> Vec<i32> {
-    let mut out: Vec<(u64, i32)> = Vec::new();
+    let mut primary: Vec<(u64, i32)> = Vec::new();
+    let mut fallback: Vec<(u64, i32)> = Vec::new();
     let Ok(rd) = fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -41,7 +42,9 @@ pub fn find_pids() -> Vec<i32> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !matches!(base.as_str(), "wechat" | "weixin" | "wechatappex") {
+        let is_primary = matches!(base.as_str(), "wechat" | "weixin");
+        let is_fallback = base == "wechatappex";
+        if !is_primary && !is_fallback {
             continue;
         }
         let rss = fs::read_to_string(format!("/proc/{pid}/statm"))
@@ -53,10 +56,19 @@ pub fn find_pids() -> Vec<i32> {
             })
             .unwrap_or(0)
             * 4096;
-        out.push((rss, pid));
+        if is_primary {
+            primary.push((rss, pid));
+        } else {
+            fallback.push((rss, pid));
+        }
     }
-    out.sort_by(|a, b| b.0.cmp(&a.0));
-    out.into_iter().map(|(_, p)| p).collect()
+    let mut chosen = if !primary.is_empty() {
+        primary
+    } else {
+        fallback
+    };
+    chosen.sort_by(|a, b| b.0.cmp(&a.0));
+    chosen.into_iter().map(|(_, p)| p).collect()
 }
 
 /// 可读内存区间 (start, end)。
@@ -110,10 +122,30 @@ pub fn find_all(pid: i32, needle: &[u8]) -> Result<Vec<u64>> {
     if needle.is_empty() {
         return Ok(Vec::new());
     }
+    let mut res = find_all_multi(pid, &[needle.to_vec()])?;
+    Ok(res.pop().unwrap_or_default())
+}
+
+/// 单遍扫描进程可读内存，同时匹配多个 needle（避免多次重复读取数百 MB 内存）。
+pub fn find_all_multi(pid: i32, needles: &[Vec<u8>]) -> Result<Vec<Vec<u64>>> {
+    let mut hits: Vec<Vec<u64>> = vec![Vec::new(); needles.len()];
+    let max_len = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+    if needles.is_empty() || max_len == 0 {
+        return Ok(hits);
+    }
     let mut f = open_mem(pid)?;
-    let mut hits = Vec::new();
     const CHUNK: usize = 8 * 1024 * 1024;
-    let overlap = needle.len().saturating_sub(1);
+    let overlap = max_len.saturating_sub(1);
+    let finders: Vec<Option<memchr::memmem::Finder<'_>>> = needles
+        .iter()
+        .map(|n| {
+            if n.is_empty() {
+                None
+            } else {
+                Some(memchr::memmem::Finder::new(n))
+            }
+        })
+        .collect();
     for (start, end) in readable_regions(pid) {
         let mut addr = start;
         let mut carry: Vec<u8> = Vec::new();
@@ -128,8 +160,17 @@ pub fn find_all(pid: i32, needle: &[u8]) -> Result<Vec<u64>> {
             data.extend_from_slice(&carry);
             data.extend_from_slice(&buf);
             let base = addr - carry.len() as u64;
-            for i in memchr::memmem::find_iter(&data, needle) {
-                hits.push(base + i as u64);
+            let carry_len = carry.len();
+            for (idx, finder_opt) in finders.iter().enumerate() {
+                let Some(finder) = finder_opt else { continue };
+                let needle_len = needles[idx].len();
+                for i in finder.find_iter(&data) {
+                    // 跳过完全落在上一个 chunk（非跨边界）的重复命中
+                    if carry_len > 0 && i + needle_len <= carry_len {
+                        continue;
+                    }
+                    hits[idx].push(base + i as u64);
+                }
             }
             carry = if data.len() > overlap {
                 data[data.len() - overlap..].to_vec()

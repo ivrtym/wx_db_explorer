@@ -1,0 +1,1011 @@
+openapi: 3.0.3
+info:
+  title: wx-db-service OpenAPI
+  version: 0.3.0
+  description: |
+    微信 4.x 本地只读数据库服务（UDS + HTTP + SSE），原生支持多账号并发监听与按需路由。
+    支持 Lazy Init（未登录微信时返回 503 DB_NOT_READY）、多账号隔离密钥/缓存、Linux inotify + WAL 增量合并、分片连接池与 `?fresh=true` 强一致写后读、全内存流式媒体导出及实时 SSE 事件流。
+servers:
+  - url: http://127.0.0.1:9101
+    description: 默认本地 HTTP 监听地址（实际同时提供 Unix Domain Socket：$XDG_RUNTIME_DIR/wx-db.sock）
+
+tags:
+  - name: Accounts
+    description: 原生多账号枚举、状态诊断与默认活动账号切换
+  - name: System
+    description: 健康检查、诊断、重载与内置文档页面
+  - name: Messages
+    description: 会话列表、未读总览、消息明细与全局增量游标分页
+  - name: Contacts
+    description: 联系人、关系推理、群聊、群成员与标签
+  - name: Social
+    description: 好友验证请求、收藏与小程序元数据
+  - name: Moments
+    description: 朋友圈时间线与互动通知
+  - name: Media
+    description: 纯内存解密与流式下载图片/语音/视频/文件附件
+  - name: Events
+    description: 基于 Linux inotify + WAL 增量提取的 Server-Sent Events 实时事件流
+
+paths:
+  /:
+    get:
+      tags: [System]
+      summary: 打开内置 wx-db Explorer 查询网页
+      responses:
+        "200":
+          description: HTML 单页查询控制台
+          content:
+            text/html:
+              schema:
+                type: string
+  /ui:
+    get:
+      tags: [System]
+      summary: 打开内置 wx-db Explorer 查询网页（别名）
+      responses:
+        "200":
+          description: HTML 单页查询控制台
+          content:
+            text/html:
+              schema:
+                type: string
+  /swagger:
+    get:
+      tags: [System]
+      summary: 打开交互式 Swagger API 文档页
+      responses:
+        "200":
+          description: Swagger UI HTML 页面
+          content:
+            text/html:
+              schema:
+                type: string
+  /v1/openapi.json:
+    get:
+      tags: [System]
+      summary: 获取 OpenAPI 3.0.3 JSON 契约文档
+      responses:
+        "200":
+          description: OpenAPI JSON
+          content:
+            application/json:
+              schema:
+                type: object
+  /v1/openapi.yaml:
+    get:
+      tags: [System]
+      summary: 获取 OpenAPI 3.0.3 YAML 契约文档
+      responses:
+        "200":
+          description: OpenAPI YAML
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /healthz:
+    get:
+      tags: [System]
+      summary: 服务就绪状态与连接池摘要（始终返回 200）
+      responses:
+        "200":
+          description: 服务状态快照（ready=false 表示微信尚未就绪）
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthSnapshot"
+  /v1/accounts:
+    get:
+      tags: [Accounts]
+      summary: 列出所有已发现的本地微信账号及其就绪/激活状态
+      responses:
+        "200":
+          description: 账号列表及当前默认活动账号
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountsResponse"
+  /v1/accounts/{account}/activate:
+    post:
+      tags: [Accounts]
+      summary: 切换服务默认活动账号（影响未传 ?account= 的请求与 /healthz）
+      parameters:
+        - name: account
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 账号目录名、wxid 或目录前缀
+      responses:
+        "200":
+          description: 已切换为活动账号的摘要信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountSummary"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/accounts/switch:
+    post:
+      tags: [Accounts]
+      summary: 切换服务默认活动账号（支持 ?account= 或 JSON body）
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 已切换为活动账号的摘要信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/doctor:
+    get:
+      tags: [System]
+      summary: 数据库与密钥匹配自检报告
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 自检报告
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DoctorReport"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/reload:
+    post:
+      tags: [System]
+      summary: 强制重新探测账号目录与密钥（可传 ?account= 仅重载指定账号）
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 重载后的自检报告
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DoctorReport"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/sessions:
+    get:
+      tags: [Messages]
+      summary: 查询最近会话列表
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 5000
+          description: 最大返回条数
+        - name: detail
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 为 true 时返回 SessionTable 完整 19 字段（SessionDetail）
+        - name: include_hidden
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: detail=true 时是否包含隐藏会话（is_hidden=1）
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 会话列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SessionDetail"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/ui-unread:
+    get:
+      tags: [Messages]
+      summary: 查询微信客户端 UI 未读红点会话及切片（非业务消费状态）
+      description: |
+        仅反映微信桌面/移动端界面上的未读红点状态（用户点开会话后即清零），**请勿用于上游业务增量消费判断**；
+        上游可靠拉取新消息请使用 `GET /v1/messages/changes`（游标分页）或 `SSE /v1/events/messages`。
+      parameters:
+        - name: session_limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+          description: 扫描的最大活跃会话数
+        - name: per_chat_limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+          description: 每个 UI 未读会话最多拉取的消息条数
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 客户端 UI 未读会话桶数组
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/UiUnreadSessionBucket"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/messages:
+    get:
+      tags: [Messages]
+      summary: 按会话查询最近 N 条消息（跨分片自动合并，降序）
+      parameters:
+        - name: chat
+          in: query
+          required: true
+          schema:
+            type: string
+          description: 会话用户名（如 wxid_xxx 或 xxx@chatroom）
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 1000
+          description: 最大返回条数
+        - name: detail
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 为 true 时返回包含 xml_meta / source_info / status 的 MessageDetail
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 消息列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MessageDetail"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/messages/changes:
+    get:
+      tags: [Messages]
+      summary: 全局跨会话增量新消息查询（复合游标分页）
+      description: |
+        支持 `(sort_seq, chat, local_id)` 复合游标消除同毫秒边界漏消息问题；
+        `since` / `until` 下推至 SQL WHERE，`kinds` 过滤避免被 LIMIT 先行截断；
+        不传 `cursor`/`after_seq`/`since` 或传 `seed=true` 时仅定位最新水位 `next_cursor`。
+      parameters:
+        - name: cursor
+          in: query
+          schema:
+            type: string
+          description: 上次返回的 next_cursor（格式 sort_seq:local_id:hex_chat）
+        - name: after_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+          description: 起始毫秒序列号（当未提供 cursor 时生效）
+        - name: seed
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 为 true 时不返回历史消息，仅定位最新全局水位
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 100
+            minimum: 1
+            maximum: 500
+        - name: kinds
+          in: query
+          schema:
+            type: string
+          description: 逗号分隔的类型或子类型，例如 文本,图片,group_invite
+        - name: since
+          in: query
+          schema:
+            type: integer
+            format: int64
+          description: 起始时间戳（Unix 秒，已下推至 SQL）
+        - name: until
+          in: query
+          schema:
+            type: integer
+            format: int64
+          description: 结束时间戳（Unix 秒，已下推至 SQL）
+        - name: include_hidden
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 增量分页结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageChangesPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/contacts:
+    get:
+      tags: [Contacts]
+      summary: 搜索/列出联系人与关系状态
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+          description: 模糊匹配昵称/备注/微信号/wxid（留空返回全部）
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 100000
+        - name: detail
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 返回完整 ContactDetail（含 extra_buffer 解码的地区/签名/关系位）
+        - name: enrich
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: detail=true 时叠加消息流推断对端单删（peer_deleted）或拉黑（peer_blocked）
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 联系人数组
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ContactDetail"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/groups:
+    get:
+      tags: [Contacts]
+      summary: 列出所有群聊（按成员数降序）
+      parameters:
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 群聊列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Group"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/groups/{group}:
+    get:
+      tags: [Contacts]
+      summary: 查询单个群聊详情（含群公告与 ext_buffer）
+      parameters:
+        - name: group
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 群 wxid（例如 123456@chatroom）
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 群聊详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GroupDetail"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/groups/{group}/members:
+    get:
+      tags: [Contacts]
+      summary: 查询指定群成员列表
+      parameters:
+        - name: group
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: detail
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 为 true 时返回群内显示昵称、头像与是否互加好友标记
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 群成员列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GroupMemberDetail"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/labels:
+    get:
+      tags: [Contacts]
+      summary: 查询联系人标签列表
+      parameters:
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 标签列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Label"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/friend-requests:
+    get:
+      tags: [Social]
+      summary: 查询好友验证申请（合并 FMessageTable、fmessage 与 stranger 并裁决通过状态）
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 500
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 好友验证列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FriendRequest"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/favorites:
+    get:
+      tags: [Social]
+      summary: 查询收藏条目（含小程序卡片元数据与标签）
+      parameters:
+        - name: kind
+          in: query
+          schema:
+            type: string
+          description: 类型筛选，如 all / mini_program / link / file / image / video / text / note
+        - name: search
+          in: query
+          schema:
+            type: string
+          description: 匹配标题、描述、标签、appid 或 pagepath
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            minimum: 1
+            maximum: 500
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 收藏条目数组
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FavoriteItem"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/moments:
+    get:
+      tags: [Moments]
+      summary: 查询朋友圈时间线
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+        - name: me
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 仅看当前登录账号发布
+        - name: keyword
+          in: query
+          schema:
+            type: string
+          description: 正文关键字过滤
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 朋友圈动态数组
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Moment"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/moments/{tid}:
+    get:
+      tags: [Moments]
+      summary: 按 tid 查询单条朋友圈详情
+      parameters:
+        - name: tid
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 单条朋友圈详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Moment"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/moments/interactions:
+    get:
+      tags: [Moments]
+      summary: 查询朋友圈点赞/评论互动通知及未读数
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+        - name: unread
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: 为 true 时仅返回未读互动
+        - $ref: "#/components/parameters/FreshParam"
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 互动列表及未读总数
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MomentInteractionsPayload"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/media/{kind}/{chat}/{local_id}:
+    get:
+      tags: [Media]
+      summary: 内存解密并流式下载消息媒体（零临时文件）
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [image, voice, video, file]
+          description: 媒体类型（兼容图片/语音/视频/文件）
+        - name: chat
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 会话 username
+        - name: local_id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+          description: 消息 local_id
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [original, mid, thumb]
+          description: 仅 kind=image 有效；不传时按 original -> mid -> thumb 优先级选择
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: 二进制媒体流（带 Content-Type、Content-Disposition 与 X-Media-Tier）
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/DbNotReady"
+  /v1/events/messages:
+    get:
+      tags: [Events]
+      summary: 订阅消息事件 SSE 流（message / gap / db_ready / lagged）
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: text/event-stream 实时事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+  /v1/events/friend-requests:
+    get:
+      tags: [Events]
+      summary: 订阅好友验证事件 SSE 流（friend_request / db_ready / lagged）
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: text/event-stream 实时事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+  /v1/events/all:
+    get:
+      tags: [Events]
+      summary: 订阅全部数据库变更 SSE 流（message / gap / friend_request / moment / contact_changed / db_ready / lagged）
+      parameters:
+        - $ref: "#/components/parameters/AccountParam"
+      responses:
+        "200":
+          description: text/event-stream 实时事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+components:
+  parameters:
+    AccountParam:
+      name: account
+      in: query
+      required: false
+      schema:
+        type: string
+      description: 指定目标账号目录名、wxid 或前缀（也可通过请求头 X-Wx-Account 传递；省略则使用当前活动账号）
+    FreshParam:
+      name: fresh
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: 设为 true 时绕过分片连接池并即时校验合并 WAL（强一致写后读）
+  responses:
+    BadRequest:
+      description: 请求参数错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    NotFound:
+      description: 目标记录或本地媒体不存在
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    DbNotReady:
+      description: 微信尚未登录或数据库尚未就绪（Lazy Init 等待状态）
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+  schemas:
+    ApiError:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          example: DB_NOT_READY
+        message:
+          type: string
+    HealthSnapshot:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        ready:
+          type: boolean
+        account:
+          type: string
+        wxid:
+          type: string
+        nick_name:
+          type: string
+        alias:
+          type: string
+        avatar_url:
+          type: string
+        db_files:
+          type: integer
+        keys_ok:
+          type: integer
+        wal_count:
+          type: integer
+        cached_conns:
+          type: integer
+        active_account:
+          type: string
+          nullable: true
+        accounts_total:
+          type: integer
+        accounts_ready:
+          type: integer
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccountSummary"
+        error:
+          type: string
+          nullable: true
+    AccountSummary:
+      type: object
+      properties:
+        account: { type: string }
+        wxid: { type: string }
+        nick_name: { type: string }
+        alias: { type: string }
+        avatar_url: { type: string }
+        dir: { type: string }
+        db_files: { type: integer }
+        keys_ok: { type: integer }
+        wal_count: { type: integer }
+        ready: { type: boolean }
+        active: { type: boolean }
+        last_mtime: { type: integer, format: int64 }
+        cached_conns: { type: integer }
+        key_warning: { type: string, nullable: true }
+        error: { type: string, nullable: true }
+    AccountsResponse:
+      type: object
+      properties:
+        active_account: { type: string, nullable: true }
+        accounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AccountSummary"
+    DoctorReport:
+      type: object
+      properties:
+        account: { type: string }
+        wxid: { type: string }
+        db_files: { type: integer }
+        keys_ok: { type: integer }
+        wal_count: { type: integer }
+        cfg_dwords_count: { type: integer }
+        cache_dir: { type: string }
+        missing:
+          type: array
+          items: { type: string }
+        key_warning:
+          type: string
+          nullable: true
+    SessionDetail:
+      type: object
+      properties:
+        username: { type: string }
+        session_type: { type: integer }
+        ui_unread:
+          type: integer
+          description: 微信客户端 UI 红点未读数（人工打开会话即清零，非上游业务消费水位）
+        ui_unread_first_msg_srv_id: { type: integer, format: int64 }
+        last_clear_ui_unread_timestamp: { type: integer, format: int64 }
+        is_hidden: { type: boolean }
+        summary: { type: string }
+        draft: { type: string }
+        status: { type: integer }
+        last_time: { type: integer }
+        sort_timestamp: { type: integer }
+        last_sender: { type: string }
+        last_sender_display_name: { type: string }
+    MessageDetail:
+      type: object
+      properties:
+        chat: { type: string }
+        server_id: { type: integer, format: int64 }
+        local_id: { type: integer, format: int64 }
+        kind: { type: string }
+        sub_kind: { type: string, nullable: true }
+        type_code: { type: integer, format: int64 }
+        sender: { type: string }
+        from_self: { type: boolean }
+        create_time: { type: integer, format: int64 }
+        sort_seq: { type: integer, format: int64 }
+        status: { type: integer }
+        upload_status: { type: integer }
+        download_status: { type: integer }
+        content: { type: string }
+        shard: { type: string }
+    MessageChangesPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageDetail"
+        next_cursor: { type: string }
+        latest_seq: { type: integer, format: int64 }
+        has_more: { type: boolean }
+        seeded: { type: boolean }
+    UiUnreadSessionBucket:
+      type: object
+      description: 微信客户端 UI 红点未读会话桶（仅反映界面状态，非上游业务消费进度）
+      properties:
+        session:
+          $ref: "#/components/schemas/SessionDetail"
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageDetail"
+    ContactDetail:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        is_friend: { type: boolean }
+        relation_status: { type: string }
+        relation_hint: { type: string }
+        alias: { type: string }
+        remark: { type: string }
+        nick_name: { type: string }
+        big_head_url: { type: string }
+        small_head_url: { type: string }
+    Group:
+      type: object
+      properties:
+        username: { type: string }
+        name: { type: string }
+        owner: { type: string }
+        member_count: { type: integer }
+    GroupDetail:
+      type: object
+      properties:
+        username: { type: string }
+        name: { type: string }
+        owner: { type: string }
+        member_count: { type: integer }
+        announcement: { type: string }
+        announcement_editor: { type: string }
+        announcement_publish_time: { type: integer }
+        chat_room_status: { type: integer }
+    GroupMemberDetail:
+      type: object
+      properties:
+        username: { type: string }
+        is_friend: { type: boolean }
+        nick_name: { type: string }
+        remark: { type: string }
+        room_display_name: { type: string }
+        is_owner: { type: boolean }
+    Label:
+      type: object
+      properties:
+        label_id: { type: integer }
+        name: { type: string }
+        sort_order: { type: integer }
+    FriendRequest:
+      type: object
+      properties:
+        source: { type: string }
+        local_id: { type: integer }
+        create_time: { type: integer }
+        username: { type: string }
+        encrypt_username: { type: string }
+        nick_name: { type: string }
+        greeting: { type: string }
+        status: { type: string }
+        is_friend: { type: boolean }
+        is_accepted: { type: boolean }
+        relation_status: { type: string }
+        direction: { type: string }
+    FavoriteItem:
+      type: object
+      properties:
+        local_id: { type: integer }
+        server_id: { type: integer }
+        kind: { type: string }
+        sub_kind: { type: string }
+        update_time: { type: integer }
+        title: { type: string }
+        description: { type: string }
+        url: { type: string }
+        tags:
+          type: array
+          items: { type: string }
+    Moment:
+      type: object
+      properties:
+        tid: { type: integer }
+        id: { type: string }
+        username: { type: string }
+        nickname: { type: string }
+        text: { type: string }
+        create_time: { type: integer }
+    Interaction:
+      type: object
+      properties:
+        local_id: { type: integer }
+        create_time: { type: integer }
+        from_username: { type: string }
+        from_nickname: { type: string }
+        content: { type: string }
+        unread: { type: boolean }
+    MomentInteractionsPayload:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Interaction"
+        unread_count:
+          type: integer

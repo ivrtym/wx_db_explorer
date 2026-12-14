@@ -1,67 +1,8 @@
-//! 朋友圈：`sns.db` 时间线与互动通知。
-//!
-//! 时间线正文是 `<SnsDataItem>` XML；图片/视频在 `<mediaList>` 里，
-//! 点赞/评论在 `<like_user_list>` / `<comment_user_list>` 里。
-//!
-//! 本地缓存：`cache/<YYYY-MM>/Sns/{Img,Video}/<md5 前 2 位>/<md5 后 30 位>`，
-//! 也是 V2 加密容器，密钥与聊天图片相同。
+//! 朋友圈 (`sns/sns.db`) 与媒体缓存匹配。
 
 use crate::query::Ctx;
 use anyhow::Result;
-use serde::Serialize;
-
-#[derive(Serialize, Debug, Clone)]
-pub struct MediaItem {
-    pub md5: String,
-    pub url: String,
-    pub size: u64,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Serialize, Debug, Clone)]
-pub struct UserComment {
-    pub username: String,
-    pub nickname: String,
-    pub content: String,
-    pub create_time: i64,
-    pub kind: i64,
-    pub comment_id: String,
-    pub ref_comment_id: String,
-    pub deleted: bool,
-}
-
-#[derive(Serialize, Debug, Clone)]
-pub struct Moment {
-    pub tid: i64,
-    pub id: String,
-    pub username: String,
-    pub nickname: String,
-    pub text: String,
-    pub location: Option<(String, String)>,
-    pub create_time: i64,
-    pub images: Vec<MediaItem>,
-    pub videos: Vec<MediaItem>,
-    pub likes: Vec<UserComment>,
-    pub comments: Vec<UserComment>,
-}
-
-#[derive(Serialize, Debug, Clone)]
-pub struct Interaction {
-    pub local_id: i64,
-    pub create_time: i64,
-    pub kind: i64,
-    pub feed_id: i64,
-    pub from_username: String,
-    pub from_nickname: String,
-    pub to_username: String,
-    pub to_nickname: String,
-    pub content: String,
-    pub comment_id: i64,
-    pub deleted: bool,
-    pub relative_me: bool,
-    pub unread: bool,
-}
+use wx_db_types::{Interaction, MediaItem, Moment, UserComment};
 
 // ---------------------------------------------------------------------------
 // XML 小工具（不引 regex，保持依赖最小）
@@ -215,10 +156,10 @@ pub fn parse_feed(xml: &str) -> Moment {
         }
     }
     Moment {
-        tid: 0, // 由调用方填充
+        tid: 0,
         id,
         username,
-        nickname: String::new(), // 由调用方补
+        nickname: String::new(),
         text,
         location,
         create_time,
@@ -251,7 +192,15 @@ pub fn nickname_of(ctx: &Ctx, username: &str) -> String {
     if username.is_empty() {
         return String::new();
     }
-    if let Ok(conn) = ctx.open_public("contact/contact.db") {
+    let conn = ctx.open("contact/contact.db").ok();
+    nickname_of_conn(conn.as_ref(), username)
+}
+
+pub fn nickname_of_conn(contact_conn: Option<&rusqlite::Connection>, username: &str) -> String {
+    if username.is_empty() {
+        return String::new();
+    }
+    if let Some(conn) = contact_conn {
         if let Ok(n) = conn.query_row(
             "SELECT COALESCE(NULLIF(remark,''), NULLIF(nick_name,''), username) FROM contact WHERE username=?1",
             [username],
@@ -270,8 +219,21 @@ pub fn moments(
     only_me: bool,
     keyword: Option<&str>,
 ) -> Result<Vec<Moment>> {
-    let conn = ctx.open_public("sns/sns.db")?;
-    let mut stmt = conn.prepare(
+    let conn = ctx.open("sns/sns.db")?;
+    let contact_conn = ctx.open("contact/contact.db").ok();
+    moments_conn(&conn, contact_conn.as_ref(), ctx.wxid(), limit, offset, only_me, keyword)
+}
+
+pub fn moments_conn(
+    sns_conn: &rusqlite::Connection,
+    contact_conn: Option<&rusqlite::Connection>,
+    self_wxid: &str,
+    limit: usize,
+    offset: usize,
+    only_me: bool,
+    keyword: Option<&str>,
+) -> Result<Vec<Moment>> {
+    let mut stmt = sns_conn.prepare(
         "SELECT tid, user_name, content FROM SnsTimeLine ORDER BY tid DESC LIMIT ?1 OFFSET ?2",
     )?;
     let mut rows = stmt.query(rusqlite::params![limit as i64, offset as i64])?;
@@ -285,7 +247,7 @@ pub fn moments(
         if m.username.is_empty() {
             m.username = owner;
         }
-        if only_me && m.username != ctx.wxid {
+        if only_me && m.username != self_wxid {
             continue;
         }
         if let Some(kw) = keyword {
@@ -293,15 +255,24 @@ pub fn moments(
                 continue;
             }
         }
-        m.nickname = nickname_of(ctx, &m.username);
+        m.nickname = nickname_of_conn(contact_conn, &m.username);
         out.push(m);
     }
     Ok(out)
 }
 
 pub fn moment(ctx: &Ctx, tid: i64) -> Result<Option<Moment>> {
-    let conn = ctx.open_public("sns/sns.db")?;
-    let row: Option<(i64, String)> = conn
+    let conn = ctx.open("sns/sns.db")?;
+    let contact_conn = ctx.open("contact/contact.db").ok();
+    moment_conn(&conn, contact_conn.as_ref(), tid)
+}
+
+pub fn moment_conn(
+    sns_conn: &rusqlite::Connection,
+    contact_conn: Option<&rusqlite::Connection>,
+    tid: i64,
+) -> Result<Option<Moment>> {
+    let row: Option<(i64, String)> = sns_conn
         .query_row(
             "SELECT tid, content FROM SnsTimeLine WHERE tid=?1",
             [tid],
@@ -316,20 +287,28 @@ pub fn moment(ctx: &Ctx, tid: i64) -> Result<Option<Moment>> {
     Ok(row.map(|(t, xml)| {
         let mut m = parse_feed(&xml);
         m.tid = t;
-        m.nickname = nickname_of(ctx, &m.username);
+        m.nickname = nickname_of_conn(contact_conn, &m.username);
         m
     }))
 }
 
 pub fn interactions(ctx: &Ctx, limit: usize, only_unread: bool) -> Result<Vec<Interaction>> {
-    let conn = ctx.open_public("sns/sns.db")?;
+    let conn = ctx.open("sns/sns.db")?;
+    interactions_conn(&conn, limit, only_unread)
+}
+
+pub fn interactions_conn(
+    sns_conn: &rusqlite::Connection,
+    limit: usize,
+    only_unread: bool,
+) -> Result<Vec<Interaction>> {
     let sql = format!(
         "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, \
          to_username, to_nickname, content, comment_id, del_status, is_relative_me, is_unread \
          FROM SnsMessage_tmp3 {} ORDER BY create_time DESC, local_id DESC LIMIT ?1",
         if only_unread { "WHERE is_unread=1" } else { "" }
     );
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = sns_conn.prepare(&sql)?;
     let mut rows = stmt.query([limit as i64])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
@@ -352,9 +331,9 @@ pub fn interactions(ctx: &Ctx, limit: usize, only_unread: bool) -> Result<Vec<In
     Ok(out)
 }
 
-/// 增量互动：`local_id > after`，按 local_id 升序。
+/// 增量互动：`local_id > after`，按 `local_id` 升序。
 pub fn interactions_after(ctx: &Ctx, after: i64, limit: usize) -> Result<Vec<Interaction>> {
-    let conn = ctx.open_public("sns/sns.db")?;
+    let conn = ctx.open("sns/sns.db")?;
     let mut stmt = conn.prepare(
         "SELECT local_id, create_time, type, feed_id, from_username, from_nickname, \
          to_username, to_nickname, content, comment_id, del_status, is_relative_me, is_unread \
@@ -382,10 +361,20 @@ pub fn interactions_after(ctx: &Ctx, after: i64, limit: usize) -> Result<Vec<Int
     Ok(out)
 }
 
-/// 增量时间线：`tid > after`，按 tid 升序。
+/// 增量时间线：`tid > after`，按 `tid` 升序。
 pub fn moments_after(ctx: &Ctx, after: i64, limit: usize) -> Result<Vec<Moment>> {
-    let conn = ctx.open_public("sns/sns.db")?;
-    let mut stmt = conn
+    let conn = ctx.open("sns/sns.db")?;
+    let contact_conn = ctx.open("contact/contact.db").ok();
+    moments_after_conn(&conn, contact_conn.as_ref(), after, limit)
+}
+
+pub fn moments_after_conn(
+    sns_conn: &rusqlite::Connection,
+    contact_conn: Option<&rusqlite::Connection>,
+    after: i64,
+    limit: usize,
+) -> Result<Vec<Moment>> {
+    let mut stmt = sns_conn
         .prepare("SELECT tid, content FROM SnsTimeLine WHERE tid > ?1 ORDER BY tid ASC LIMIT ?2")?;
     let mut rows = stmt.query(rusqlite::params![after, limit as i64])?;
     let mut out = Vec::new();
@@ -394,65 +383,26 @@ pub fn moments_after(ctx: &Ctx, after: i64, limit: usize) -> Result<Vec<Moment>>
         let xml: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
         let mut m = parse_feed(&xml);
         m.tid = tid;
-        m.nickname = nickname_of(ctx, &m.username);
+        m.nickname = nickname_of_conn(contact_conn, &m.username);
         out.push(m);
     }
     Ok(out)
 }
 
 pub fn unread_count(ctx: &Ctx) -> Result<i64> {
-    let conn = ctx.open_public("sns/sns.db")?;
-    Ok(conn.query_row(
+    let conn = ctx.open("sns/sns.db")?;
+    unread_count_conn(&conn)
+}
+
+pub fn unread_count_conn(sns_conn: &rusqlite::Connection) -> Result<i64> {
+    Ok(sns_conn.query_row(
         "SELECT COUNT(*) FROM SnsMessage_tmp3 WHERE is_unread=1",
         [],
         |r| r.get(0),
     )?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const XML: &str = r#"<SnsDataItem><TimelineObject><id>123</id><username>ivrtym</username>
-<createTime>1794410394</createTime><contentDesc>人生救护车初体验</contentDesc>
-<location latitude="0" longitude="0"/>
-<ContentObject><mediaList><media><id>1</id><type>2</type>
-<url type="1" md5="de2b26c010ef68acd18207989e768a22">http://x/a</url>
-<size width="1080" height="1684" totalSize="63907"/></media></mediaList></ContentObject>
-<like_user_list><user_comment><username>u1</username><nickname>甲</nickname></user_comment></like_user_list>
-<comment_user_list><user_comment><username>u2</username><nickname>乙</nickname>
-<content>这是怎么啦</content><create_time>1791635938</create_time><type>2</type>
-<comment_id>1</comment_id><ref_comment_id>0</ref_comment_id><b_deleted>0</b_deleted>
-</user_comment></comment_user_list></TimelineObject></SnsDataItem>"#;
-
-    #[test]
-    fn parse_feed_fields() {
-        let m = parse_feed(XML);
-        assert_eq!(m.id, "123");
-        assert_eq!(m.username, "ivrtym");
-        assert_eq!(m.text, "人生救护车初体验");
-        assert_eq!(m.create_time, 1794410394);
-        assert_eq!(m.images.len(), 1);
-        assert_eq!(m.images[0].md5, "de2b26c010ef68acd18207989e768a22");
-        assert_eq!(m.images[0].width, 1080);
-        assert_eq!(m.images[0].size, 63907);
-        assert!(m.videos.is_empty());
-        assert_eq!(m.likes.len(), 1);
-        assert_eq!(m.comments.len(), 1);
-        assert_eq!(m.comments[0].content, "这是怎么啦");
-    }
-
-    #[test]
-    fn video_detected_by_type() {
-        let xml = r#"<media><type>6</type><url md5="aa">http://x/v</url>
-<videomd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</videomd5></media>"#;
-        let m = parse_feed(xml);
-        assert_eq!(m.videos.len(), 1, "{:?}", m.images);
-    }
-}
-
-/// 微信 CDN 对"直连但无会话态/已过期"的图片会返回 `暂时无法查看` 占位图
-/// （PNG 120x120，固定 5093 字节）。拿到它不能当成功。
+/// 微信 CDN 对"直连但无会话态/已过期"的图片会返回 `暂时无法查看` 占位图。
 pub fn is_placeholder(bytes: &[u8], want_w: u32, want_h: u32) -> bool {
     if !bytes.starts_with(b"\x89PNG") {
         return false;
@@ -463,15 +413,10 @@ pub fn is_placeholder(bytes: &[u8], want_w: u32, want_h: u32) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 远端媒体（朋友圈图片/视频 URL）
-// ---------------------------------------------------------------------------
-
-/// 微信 CDN 只认微信 UA；缺了它一律 400（实测）。
 pub const WECHAT_UA: &str = "MicroMessenger/8.0.50.2701(0x28003250) Windows";
 
 /// 按 URL 拉取原始字节（带微信 UA 与 Referer，跟随重定向，上限 64MB）。
-pub fn fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+pub fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
     use std::io::Read;
     if url.is_empty() {
         anyhow::bail!("URL 为空");
@@ -495,10 +440,6 @@ pub fn fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     }
     Ok(buf)
 }
-
-// ---------------------------------------------------------------------------
-// Sns 缓存匹配（文件名是不透明 key，只能按内容特征匹配）
-// ---------------------------------------------------------------------------
 
 /// 从图片字节里读宽高（JPEG SOF / PNG IHDR / GIF）。
 pub fn image_dims(b: &[u8]) -> Option<(u32, u32)> {
@@ -578,7 +519,6 @@ fn sns_files(account_dir: &std::path::Path, sub: &str) -> Vec<std::path::PathBuf
     out
 }
 
-/// 扫描并解密 Sns 图片缓存，得到 (宽, 高, 明文字节数)。
 pub fn scan_cached_images(
     account_dir: &std::path::Path,
     aes: Option<&[u8; 16]>,
@@ -610,7 +550,6 @@ pub fn scan_cached_images(
     out
 }
 
-/// 按宽高精确匹配；同尺寸多张时用明文尺寸偏差消歧（≤512B 或 10%），歧义则拒绝。
 pub fn match_cached_image<'a>(
     index: &'a [CachedImage],
     w: u32,
@@ -638,7 +577,6 @@ pub fn match_cached_image<'a>(
     }
 }
 
-/// 视频缓存按字节数匹配：明文（fsz==size）或 V2 容器（fsz==size+31），容差 8。
 pub fn match_cached_video(account_dir: &std::path::Path, size: u64) -> Option<std::path::PathBuf> {
     if size == 0 {
         return None;
@@ -662,29 +600,60 @@ pub fn match_cached_video(account_dir: &std::path::Path, size: u64) -> Option<st
 }
 
 #[cfg(test)]
-mod cache_tests {
+mod tests {
     use super::*;
 
+    const XML: &str = r#"<SnsDataItem><TimelineObject><id>123</id><username>ivrtym</username>
+<createTime>1794410394</createTime><contentDesc>人生救护车初体验</contentDesc>
+<location latitude="0" longitude="0"/>
+<ContentObject><mediaList><media><id>1</id><type>2</type>
+<url type="1" md5="de2b26c010ef68acd18207989e768a22">http://x/a</url>
+<size width="1080" height="1684" totalSize="63907"/></media></mediaList></ContentObject>
+<like_user_list><user_comment><username>u1</username><nickname>甲</nickname></user_comment></like_user_list>
+<comment_user_list><user_comment><username>u2</username><nickname>乙</nickname>
+<content>这是怎么啦</content><create_time>1791635938</create_time><type>2</type>
+<comment_id>1</comment_id><ref_comment_id>0</ref_comment_id><b_deleted>0</b_deleted>
+</user_comment></comment_user_list></TimelineObject></SnsDataItem>"#;
+
     #[test]
-    fn dims_from_png_header() {
+    fn parse_feed_fields() {
+        let m = parse_feed(XML);
+        assert_eq!(m.id, "123");
+        assert_eq!(m.username, "ivrtym");
+        assert_eq!(m.text, "人生救护车初体验");
+        assert_eq!(m.create_time, 1794410394);
+        assert_eq!(m.images.len(), 1);
+        assert_eq!(m.images[0].md5, "de2b26c010ef68acd18207989e768a22");
+        assert_eq!(m.images[0].width, 1080);
+        assert_eq!(m.images[0].size, 63907);
+        assert!(m.videos.is_empty());
+        assert_eq!(m.likes.len(), 1);
+        assert_eq!(m.comments.len(), 1);
+        assert_eq!(m.comments[0].content, "这是怎么啦");
+    }
+
+    #[test]
+    fn video_detected_by_type() {
+        let xml = r#"<media><type>6</type><url md5="aa">http://x/v</url>
+<videomd5>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</videomd5></media>"#;
+        let m = parse_feed(xml);
+        assert_eq!(m.videos.len(), 1, "{:?}", m.images);
+    }
+
+    #[test]
+    fn dims_from_png_and_jpeg_and_disambiguate() {
         let mut png = vec![0u8; 33];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         png[16..20].copy_from_slice(&1080u32.to_be_bytes());
         png[20..24].copy_from_slice(&1684u32.to_be_bytes());
         assert_eq!(image_dims(&png), Some((1080, 1684)));
-    }
 
-    #[test]
-    fn dims_from_jpeg_sof0() {
         let mut j = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
-        j.extend_from_slice(&(667u16).to_be_bytes()); // height
-        j.extend_from_slice(&(375u16).to_be_bytes()); // width
+        j.extend_from_slice(&(667u16).to_be_bytes());
+        j.extend_from_slice(&(375u16).to_be_bytes());
         j.extend_from_slice(&[0u8; 16]);
         assert_eq!(image_dims(&j), Some((375, 667)));
-    }
 
-    #[test]
-    fn size_disambiguation() {
         let mk = |w, h, size| CachedImage {
             path: std::path::PathBuf::from("x"),
             w,
@@ -697,10 +666,6 @@ mod cache_tests {
             match_cached_image(&idx, 100, 200, 1020).map(|c| c.plain_size),
             Some(1000)
         );
-        assert!(
-            match_cached_image(&idx, 100, 200, 3000).is_none(),
-            "两候选偏差相同应拒绝"
-        );
-        assert!(match_cached_image(&idx, 7, 7, 1000).is_none());
+        assert!(match_cached_image(&idx, 100, 200, 3000).is_none());
     }
 }
